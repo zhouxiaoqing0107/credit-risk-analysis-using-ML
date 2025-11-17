@@ -1,0 +1,250 @@
+#include "credit_risk_analysis.h"
+#include <time.h> // 用于计时
+
+// Sigmoid函数的实现
+float sigmoid(float x) {
+    if (x > 700) return 1.0;  // 防止指数溢出
+    if (x < -700) return 0.0;
+    return 1.0 / (1.0 + exp(-x));
+}
+
+// 初始化缩放器
+void init_scaler(MinMaxScaler* scaler) {
+    scaler->feature_count = FEATURE_COUNT;
+    
+    // 从Python模型获取的实际缩放参数
+    float min_vals[FEATURE_COUNT] = {
+        21.0, 0.0, -3.1071999999999999e+04, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+    };
+    
+    float max_vals[FEATURE_COUNT] = {
+        102.0, 1.0, 3.1071999999999999e+04, 1.0, 1.0, 2.0, 1.0, 1.0, 6.0, 1.0, 1.0, 15.0, 1.0, 1.0, 1.0, 1.0, 8.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+    };
+    
+    for (int i = 0; i < FEATURE_COUNT; i++) {
+        scaler->min[i] = min_vals[i];
+        scaler->max[i] = max_vals[i];
+    }
+}
+
+// 初始化模型
+void init_model(LogisticRegressionModel* model) {
+    model->feature_count = FEATURE_COUNT;
+    model->intercept = 2.59080879;
+    
+    // 从Python模型获取的实际系数
+    float coeffs[FEATURE_COUNT] = {
+        -4.71862212, -0.31291563, 0.73495969, -0.4327396, -0.89381264, -0.61420045, -0.14426138, 1.54482803, -0.0510481, -0.07124142, -0.23462533, -0.08454728, -0.11845493, -0.15727434, -0.03037816, -0.09984383, -0.03385638, -0.06593948, -0.02161028, -0.02145447, -0.01847059, -0.00570824, -0.00367407, -0.00135689, -0.00055546, -0.0001838, -0.00005422, -0.00001429, -0.00000342, -0.00000077, -0.00000017, -0.00000003, -0.00000001, 0.0
+    };
+    
+    for (int i = 0; i < FEATURE_COUNT; i++) {
+        model->coefficients[i] = coeffs[i];
+    }
+}
+
+// 特征缩放的实现
+void scale_features(PreprocessedData* data, MinMaxScaler* scaler) {
+    for (int i = 0; i < scaler->feature_count; i++) {
+        float min_val = scaler->min[i];
+        float max_val = scaler->max[i];
+        float feature = data->features[i];
+        
+        // 避免除以零
+        if (max_val != min_val) {
+            data->features[i] = (feature - min_val) / (max_val - min_val);
+        } else {
+            data->features[i] = 0.0;
+        }
+    }
+}
+
+// 预测概率的实现
+float predict_probability(PreprocessedData* data, LogisticRegressionModel* model) {
+    // 计算线性组合
+    float linear_sum = model->intercept;
+    
+    for (int i = 0; i < model->feature_count; i++) {
+        linear_sum += model->coefficients[i] * data->features[i];
+    }
+    
+    // 应用sigmoid函数
+    return sigmoid(linear_sum);
+}
+
+// 预测类别的实现
+int predict_class(PreprocessedData* data, LogisticRegressionModel* model, float threshold) {
+    float probability = predict_probability(data, model);
+    return (probability >= threshold) ? 1 : 0;
+}
+
+// 批量预测的实现
+void batch_predict(PreprocessedData* data, int data_count, LogisticRegressionModel* model, float threshold, int* predictions) {
+    for (int i = 0; i < data_count; i++) {
+        predictions[i] = predict_class(&data[i], model, threshold);
+    }
+}
+
+// 预处理客户数据的实现
+void preprocess_customer_data(CustomerData* customer, PreprocessedData* preprocessed) {
+    // 这里需要根据实际的特征处理逻辑来实现
+    // 目前暂时将所有数值特征直接填充到预处理数据中
+    // 注意：这只是一个简化的实现，实际需要根据Python代码中的预处理逻辑来调整
+    
+    float* features = preprocessed->features;
+    int index = 0;
+    
+    // 数值特征直接使用
+    features[index++] = (float)customer->age;
+    features[index++] = (strcmp(customer->gender, "M") == 0) ? 1.0 : 0.0;
+    features[index++] = customer->no_of_days_employed;
+    features[index++] = customer->migrant_worker;
+    features[index++] = (strcmp(customer->owns_house, "Y") == 0) ? 1.0 : 0.0;
+    features[index++] = (strcmp(customer->owns_car, "Y") == 0) ? 1.0 : 0.0;
+    
+    // 其他特征需要根据实际预处理逻辑来转换，这里暂时用0填充
+    for (; index < FEATURE_COUNT; index++) {
+        features[index] = 0.0;
+    }
+}
+
+// 示例函数，用于测试
+int test_prediction() {
+    // 创建一个示例客户数据
+    CustomerData customer;
+    strcpy(customer.name, "JAMES WILSON");
+    strcpy(customer.gender, "M");
+    strcpy(customer.owns_car, "N");
+    strcpy(customer.owns_house, "Y");
+    strcpy(customer.occupation_type, "Private Sector Employee");
+    strcpy(customer.type_of_residence, "Rented Apartment");
+    
+    customer.customer_id = 1;
+    customer.age = 26;
+    customer.net_yearly_income = 120000.0;
+    customer.no_of_dependents = 0.0;
+    customer.no_of_days_employed = -1500.0;
+    customer.total_months_employed = 0.0;
+    customer.migrant_worker = 0.0;
+    customer.annual_debt_payments = 10000.0;
+    customer.credit_limit = 5000.0;
+    customer.credit_score = 750.0;
+    customer.previous_loan_amount = 0.0;
+    customer.current_loan_amount = 0.0;
+    customer.loan_enquiry = 0.0;
+    customer.loan_tenure = 0.0;
+    customer.monthly_balance = 1000.0;
+    customer.credit_card_utilization_ratio = 0.2;
+    customer.payment_behaviour = 0.0;
+    customer.delay_from_due_date = 0.0;
+    customer.num_credit_inquiries = 0.0;
+    customer.num_credit_cards = 1.0;
+    customer.num_of_defaults = 0.0;
+    customer.num_of_loans = 0.0;
+    customer.outstanding_debt = 0.0;
+    customer.payment_of_min_amount = 0.0;
+    customer.total_emi_per_month = 0.0;
+    customer.amount_invested_monthly = 0.0;
+    customer.monthly_inhand_salary = 10000.0;
+    
+    // 预处理数据
+    PreprocessedData preprocessed;
+    preprocess_customer_data(&customer, &preprocessed);
+    
+    // 初始化缩放器和模型
+    MinMaxScaler scaler;
+    init_scaler(&scaler);
+    
+    LogisticRegressionModel model;
+    init_model(&model);
+    
+    // 缩放特征
+    scale_features(&preprocessed, &scaler);
+    
+    // 预测概率和类别
+    float probability = predict_probability(&preprocessed, &model);
+    int prediction = predict_class(&preprocessed, &model, 0.5);
+    
+    // 打印结果
+    printf("Prediction Probability: %f\n", probability);
+    printf("Prediction Class: %d\n", prediction);
+    
+    return prediction;
+}
+
+// 性能测试函数
+void performance_test() {
+    // 创建一个示例客户数据
+    CustomerData customer;
+    strcpy(customer.name, "JAMES WILSON");
+    strcpy(customer.gender, "M");
+    strcpy(customer.owns_car, "N");
+    strcpy(customer.owns_house, "Y");
+    strcpy(customer.occupation_type, "Private Sector Employee");
+    strcpy(customer.type_of_residence, "Rented Apartment");
+    
+    customer.customer_id = 1;
+    customer.age = 26;
+    customer.net_yearly_income = 120000.0;
+    customer.no_of_dependents = 0.0;
+    customer.no_of_days_employed = -1500.0;
+    customer.total_months_employed = 0.0;
+    customer.migrant_worker = 0.0;
+    customer.annual_debt_payments = 10000.0;
+    customer.credit_limit = 5000.0;
+    customer.credit_score = 750.0;
+    customer.previous_loan_amount = 0.0;
+    customer.current_loan_amount = 0.0;
+    customer.loan_enquiry = 0.0;
+    customer.loan_tenure = 0.0;
+    customer.monthly_balance = 1000.0;
+    customer.credit_card_utilization_ratio = 0.2;
+    customer.payment_behaviour = 0.0;
+    customer.delay_from_due_date = 0.0;
+    customer.num_credit_inquiries = 0.0;
+    customer.num_credit_cards = 1.0;
+    customer.num_of_defaults = 0.0;
+    customer.num_of_loans = 0.0;
+    customer.outstanding_debt = 0.0;
+    customer.payment_of_min_amount = 0.0;
+    customer.total_emi_per_month = 0.0;
+    customer.amount_invested_monthly = 0.0;
+    customer.monthly_inhand_salary = 10000.0;
+    
+    // 预处理数据
+    PreprocessedData preprocessed;
+    preprocess_customer_data(&customer, &preprocessed);
+    
+    // 初始化缩放器和模型
+    MinMaxScaler scaler;
+    init_scaler(&scaler);
+    
+    LogisticRegressionModel model;
+    init_model(&model);
+    
+    // 缩放特征
+    scale_features(&preprocessed, &scaler);
+    
+    // 测试多次预测的平均时间
+    int iterations = 1000000; // 100万次迭代
+    clock_t start, end;
+    double total_time;
+    
+    start = clock();
+    for (int i = 0; i < iterations; i++) {
+        predict_probability(&preprocessed, &model);
+    }
+    end = clock();
+    
+    total_time = ((double) (end - start)) / CLOCKS_PER_SEC;
+    
+    printf("\n性能测试结果：\n");
+    printf("迭代次数：%d\n", iterations);
+    printf("总执行时间：%f 秒\n", total_time);
+    printf("平均每次执行时间：%f 微秒\n", (total_time * 1000000) / iterations);
+}
+
+int main() {
+    test_prediction();
+    performance_test();
+    return 0;
+}
