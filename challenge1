@@ -1,0 +1,507 @@
+import numpy as np
+import heapq
+from typing import List, Tuple, Dict, Optional
+
+class LeafWiseTree:
+    """
+    按叶子分裂的决策树类，用于LeafXGBoost模型
+    
+    参数：
+    max_depth: int 树的最大深度
+    min_child_weight: float 子节点的最小权重
+    reg_lambda: float L2正则化参数
+    reg_alpha: float L1正则化参数
+    gamma: float 分裂所需的最小增益
+    max_leaves: int 最大叶子节点数
+    """
+    
+    def __init__(self, max_depth: int = 3, min_child_weight: float = 1.0, 
+                 reg_lambda: float = 1.0, reg_alpha: float = 0.0, 
+                 gamma: float = 0.0, max_leaves: int = 2**3):
+        self.max_depth = max_depth
+        self.min_child_weight = min_child_weight
+        self.reg_lambda = reg_lambda
+        self.reg_alpha = reg_alpha
+        self.gamma = gamma
+        self.max_leaves = max_leaves
+        self.tree_structure = None  # 存储树的结构
+        self.num_leaves = 0  # 当前叶子节点数
+    
+    def _calculate_gain(self, G: float, H: float, G_l: float, H_l: float, G_r: float, H_r: float) -> float:
+        """
+        计算分裂增益
+        
+        参数：
+        G: 父节点的一阶导数之和
+        H: 父节点的二阶导数之和
+        G_l: 左子节点的一阶导数之和
+        H_l: 左子节点的二阶导数之和
+        G_r: 右子节点的一阶导数之和
+        H_r: 右子节点的二阶导数之和
+        
+        返回：
+        gain: 分裂增益
+        """
+        def split_score(g, h):
+            return g**2 / (h + self.reg_lambda) - self.reg_alpha * abs(g / (h + self.reg_lambda)) if h != 0 else 0
+        
+        gain = 0.5 * (split_score(G_l, H_l) + split_score(G_r, H_r) - split_score(G, H)) - self.gamma
+        return max(gain, 0)
+    
+    def _find_best_split(self, X: np.ndarray, G: np.ndarray, H: np.ndarray) -> Tuple[Optional[int], Optional[float], float]:
+        """
+        寻找最佳分裂点
+        
+        参数：
+        X: 特征矩阵 (n_samples, n_features)
+        G: 一阶导数数组 (n_samples,)
+        H: 二阶导数数组 (n_samples,)
+        
+        返回：
+        best_feature: 最佳分裂特征
+        best_threshold: 最佳分裂阈值
+        best_gain: 最佳分裂增益
+        """
+        best_feature = None
+        best_threshold = None
+        best_gain = 0.0
+        n_features = X.shape[1]
+        
+        for feature_idx in range(n_features):
+            # 对特征值进行排序并去重
+            feature_values = X[:, feature_idx]
+            unique_values = np.unique(feature_values)
+            
+            if len(unique_values) == 1:
+                continue  # 只有一个值，无法分裂
+            
+            # 按特征值排序样本
+            sorted_indices = np.argsort(feature_values)
+            sorted_G = G[sorted_indices]
+            sorted_H = H[sorted_indices]
+            sorted_fv = feature_values[sorted_indices]
+            
+            # 计算累计和
+            cumsum_G = np.cumsum(sorted_G)[:-1]  # 左子树G和
+            cumsum_H = np.cumsum(sorted_H)[:-1]  # 左子树H和
+            total_G = cumsum_G[-1] + sorted_G[-1]
+            total_H = cumsum_H[-1] + sorted_H[-1]
+            
+            # 计算分裂增益
+            for i in range(len(cumsum_G)):
+                G_l = cumsum_G[i]
+                H_l = cumsum_H[i]
+                G_r = total_G - G_l
+                H_r = total_H - H_l
+                
+                # 检查子节点权重
+                if H_l < self.min_child_weight or H_r < self.min_child_weight:
+                    continue
+                
+                gain = self._calculate_gain(total_G, total_H, G_l, H_l, G_r, H_r)
+                
+                if gain > best_gain:
+                    best_gain = gain
+                    best_feature = feature_idx
+                    # 选择中间值作为阈值
+                    best_threshold = (sorted_fv[i] + sorted_fv[i+1]) / 2
+        
+        return best_feature, best_threshold, best_gain
+    
+    def fit(self, X: np.ndarray, g: np.ndarray, h: np.ndarray, logger: Optional[List[str]] = None) -> None:
+        """
+        训练按叶子分裂的决策树
+        
+        参数：
+        X: 特征矩阵 (n_samples, n_features)
+        g: 一阶导数 (n_samples,)
+        h: 二阶导数 (n_samples,)
+        logger: 日志列表，用于记录中间结果
+        """
+        n_samples, n_features = X.shape
+        total_G = np.sum(g)
+        total_H = np.sum(h)
+        
+        # 初始化为根节点
+        # 节点结构: (depth, is_leaf, feature, threshold, value, G, H, samples_idx)
+        # 对于叶子节点，feature和threshold为None，value为预测值
+        root_value = -total_G / (total_H + self.reg_lambda)  # 根节点的值基于总梯度和Hessian计算
+        root = (0, True, None, None, root_value, total_G, total_H, np.arange(n_samples))
+        
+        # 使用优先级队列选择最有分裂潜力的叶子节点
+        # 队列元素: (-gain, node)
+        # 使用负增益是因为heapq是最小堆，我们需要最大的增益
+        priority_queue = []
+        
+        self.tree_structure = root
+        self.num_leaves = 1
+        
+        # 如果只有一个叶子节点且达到最大叶子数，直接返回
+        if self.num_leaves >= self.max_leaves:
+            return
+        
+        # 尝试分裂根节点
+        best_feature, best_threshold, best_gain = self._find_best_split(X[root[7]], g[root[7]], h[root[7]])
+        if best_gain > 0:
+            heapq.heappush(priority_queue, (-best_gain, root, best_feature, best_threshold))
+            
+            if logger is not None:
+                logger.append(f"Root node split gain: {best_gain:.6f}, feature: {best_feature}, threshold: {best_threshold:.6f}")
+        
+        while priority_queue and self.num_leaves < self.max_leaves:
+            # 取出增益最大的叶子节点
+            neg_gain, node, best_feature, best_threshold = heapq.heappop(priority_queue)
+            current_gain = -neg_gain
+            depth, is_leaf, _, _, value, node_G, node_H, node_samples_idx = node
+            
+            if not is_leaf:
+                continue  # 不是叶子节点，跳过
+            
+            if depth >= self.max_depth:
+                continue  # 达到最大深度，跳过
+            
+            # 进行分裂
+            X_node = X[node_samples_idx]
+            feature_values = X_node[:, best_feature]
+            
+            # 划分左右子节点
+            left_mask = feature_values <= best_threshold
+            right_mask = feature_values > best_threshold
+            
+            left_samples_idx = node_samples_idx[left_mask]
+            right_samples_idx = node_samples_idx[right_mask]
+            
+            if len(left_samples_idx) == 0 or len(right_samples_idx) == 0:
+                continue  # 分裂后有一个子节点为空，跳过
+            
+            # 计算左右子节点的G和H
+            left_G = np.sum(g[left_samples_idx])
+            left_H = np.sum(h[left_samples_idx])
+            right_G = np.sum(g[right_samples_idx])
+            right_H = np.sum(h[right_samples_idx])
+            
+            # 计算左右子节点的预测值
+            left_value = -left_G / (left_H + self.reg_lambda)
+            right_value = -right_G / (right_H + self.reg_lambda)
+            
+            # 创建新的节点
+            left_node = (depth + 1, True, None, None, left_value, left_G, left_H, left_samples_idx)
+            right_node = (depth + 1, True, None, None, right_value, right_G, right_H, right_samples_idx)
+            
+            # 更新树结构
+            # 注意：这里我们使用递归来更新树结构
+            self._update_tree_structure(self.tree_structure, node_samples_idx, best_feature, best_threshold, left_node, right_node)
+            
+            self.num_leaves += 1  # 分裂一个叶子节点，增加两个新叶子节点，净增1
+            
+            if logger is not None:
+                logger.append(f"Split leaf node at depth {depth}, gain: {current_gain:.6f}, feature: {best_feature}, threshold: {best_threshold:.6f}")
+                logger.append(f"  Left leaf: G={left_G:.6f}, H={left_H:.6f}, value={left_value:.6f}, samples={len(left_samples_idx)}")
+                logger.append(f"  Right leaf: G={right_G:.6f}, H={right_H:.6f}, value={right_value:.6f}, samples={len(right_samples_idx)}")
+            
+            # 如果还没达到最大叶子数，继续分裂新产生的叶子节点
+            if self.num_leaves < self.max_leaves:
+                # 尝试分裂左子节点
+                left_best_feature, left_best_threshold, left_best_gain = self._find_best_split(X[left_samples_idx], g[left_samples_idx], h[left_samples_idx])
+                if left_best_gain > 0:
+                    heapq.heappush(priority_queue, (-left_best_gain, left_node, left_best_feature, left_best_threshold))
+                    
+                # 尝试分裂右子节点
+                right_best_feature, right_best_threshold, right_best_gain = self._find_best_split(X[right_samples_idx], g[right_samples_idx], h[right_samples_idx])
+                if right_best_gain > 0:
+                    heapq.heappush(priority_queue, (-right_best_gain, right_node, right_best_feature, right_best_threshold))
+    
+    def _update_tree_structure(self, node: Tuple, target_samples_idx: np.ndarray, feature: int, threshold: float, 
+                              left_node: Tuple, right_node: Tuple) -> Tuple:
+        """
+        更新树结构，将目标节点替换为分裂后的左右节点
+        
+        参数：
+        node: 当前节点
+        target_samples_idx: 目标节点的样本索引
+        feature: 分裂特征
+        threshold: 分裂阈值
+        left_node: 左子节点
+        right_node: 右子节点
+        
+        返回：
+        更新后的节点
+        """
+        depth, is_leaf, node_feature, node_threshold, value, G, H, children_or_samples = node
+        
+        # 检查当前节点是否是目标节点
+        if is_leaf:
+            # 对于叶子节点，children_or_samples是样本索引
+            if np.array_equal(children_or_samples, target_samples_idx):
+                # 将叶子节点转换为内部节点
+                return (depth, False, feature, threshold, None, G, H, (left_node, right_node))
+            else:
+                # 不是目标节点，返回原节点
+                return node
+        else:
+            # 对于内部节点，children_or_samples是左右子节点
+            left_child, right_child = children_or_samples
+            
+            # 递归更新左右子节点
+            new_left_child = self._update_tree_structure(left_child, target_samples_idx, feature, threshold, left_node, right_node)
+            new_right_child = self._update_tree_structure(right_child, target_samples_idx, feature, threshold, left_node, right_node)
+            
+            # 返回更新后的节点
+            return (depth, False, node_feature, node_threshold, value, G, H, (new_left_child, new_right_child))
+    
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        """
+        预测样本
+        
+        参数：
+        X: 特征矩阵 (n_samples, n_features)
+        
+        返回：
+        predictions: 预测值 (n_samples,)
+        """
+        n_samples = X.shape[0]
+        predictions = np.empty(n_samples, dtype=np.float64)
+        
+        for i in range(n_samples):
+            x = X[i]
+            node = self.tree_structure
+            
+            while True:
+                depth, is_leaf, feature, threshold, value, _, _, children = node
+                
+                if is_leaf:
+                    predictions[i] = value
+                    break
+                
+                # 分裂到左或右子节点
+                if x[feature] <= threshold:
+                    node = children[0]
+                else:
+                    node = children[1]
+        
+        return predictions
+
+
+class LeafXGBoost:
+    """
+    按叶子分裂的XGBoost类，保持sklearn API风格
+    
+    参数：
+    n_estimators: int 树的数量
+    max_depth: int 树的最大深度
+    min_child_weight: float 子节点的最小权重
+    reg_lambda: float L2正则化参数
+    reg_alpha: float L1正则化参数
+    gamma: float 分裂所需的最小增益
+    max_leaves: int 每棵树的最大叶子节点数
+    learning_rate: float 学习率
+    subsample: float 子样本比例
+    colsample_bytree: float 每棵树的列采样比例
+    random_state: int 随机种子
+    """
+    
+    def __init__(self, n_estimators: int = 100, max_depth: int = 3, min_child_weight: float = 1.0, 
+                 reg_lambda: float = 1.0, reg_alpha: float = 0.0, gamma: float = 0.0, max_leaves: int = 8, 
+                 learning_rate: float = 0.1, subsample: float = 1.0, colsample_bytree: float = 1.0, 
+                 random_state: int = 42):
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.min_child_weight = min_child_weight
+        self.reg_lambda = reg_lambda
+        self.reg_alpha = reg_alpha
+        self.gamma = gamma
+        self.max_leaves = max_leaves
+        self.learning_rate = learning_rate
+        self.subsample = subsample
+        self.colsample_bytree = colsample_bytree
+        self.random_state = random_state
+        self.trees = []  # 存储所有树
+        self.base_score = 0.5  # 初始预测值
+        self.initial_score = None  # 实际使用的初始预测值（基于训练数据）
+        self.logger = []  # 记录训练过程
+    
+    def _sigmoid(self, z: np.ndarray) -> np.ndarray:
+        """
+        Sigmoid函数
+        
+        参数：
+        z: 输入值
+        
+        返回：
+        sigmoid值
+        """
+        return 1.0 / (1.0 + np.exp(-z))
+    
+    def _calculate_gradients(self, y_true: np.ndarray, y_pred: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        计算一阶导数和二阶导数
+        
+        参数：
+        y_true: 真实标签 (n_samples,)
+        y_pred: 预测标签 (n_samples,)
+        
+        返回：
+        g: 一阶导数 (n_samples,)
+        h: 二阶导数 (n_samples,)
+        """
+        # 对于二分类问题，使用交叉熵损失
+        p = self._sigmoid(y_pred)
+        g = p - y_true
+        h = p * (1 - p)
+        return g, h
+    
+    def fit(self, X: np.ndarray, y: np.ndarray) -> 'LeafXGBoost':
+        """
+        训练模型
+        
+        参数：
+        X: 特征矩阵 (n_samples, n_features)
+        y: 真实标签 (n_samples,)
+        
+        返回：
+        self: 训练后的模型
+        """
+        np.random.seed(self.random_state)
+        n_samples, n_features = X.shape
+        
+        # 初始化预测值 - XGBoost默认使用0作为初始值
+        initial_score = 0.0
+        self.initial_score = initial_score  # 保存实际使用的初始预测值
+        y_pred = np.full(n_samples, initial_score, dtype=np.float64)
+        
+        self.logger.append(f"Training LeafXGBoost with {self.n_estimators} trees")
+        self.logger.append(f"Parameters: max_depth={self.max_depth}, max_leaves={self.max_leaves}, learning_rate={self.learning_rate}")
+        self.logger.append(f"Regularization: lambda={self.reg_lambda}, alpha={self.reg_alpha}, gamma={self.gamma}")
+        self.logger.append("="*80)
+        
+        for tree_idx in range(self.n_estimators):
+            self.logger.append(f"\nTree {tree_idx + 1}/{self.n_estimators}:")
+            
+            # 计算梯度
+            g, h = self._calculate_gradients(y, y_pred)
+            self.logger.append(f"  Mean gradient (g): {np.mean(g):.6f}")
+            self.logger.append(f"  Mean hessian (h): {np.mean(h):.6f}")
+            
+            # 子采样
+            if self.subsample < 1.0:
+                sample_mask = np.random.choice(n_samples, int(n_samples * self.subsample), replace=False)
+                X_sub = X[sample_mask]
+                g_sub = g[sample_mask]
+                h_sub = h[sample_mask]
+            else:
+                X_sub = X
+                g_sub = g
+                h_sub = h
+            
+            # 列采样
+            if self.colsample_bytree < 1.0:
+                feature_mask = np.random.choice(n_features, int(n_features * self.colsample_bytree), replace=False)
+                X_sub = X_sub[:, feature_mask]
+            else:
+                feature_mask = np.arange(n_features)
+            
+            # 训练一棵按叶子分裂的树
+            tree = LeafWiseTree(
+                max_depth=self.max_depth,
+                min_child_weight=self.min_child_weight,
+                reg_lambda=self.reg_lambda,
+                reg_alpha=self.reg_alpha,
+                gamma=self.gamma,
+                max_leaves=self.max_leaves
+            )
+            
+            # 记录树构建过程
+            tree_logger = []
+            tree.fit(X_sub, g_sub, h_sub, tree_logger)
+            
+            # 保存树
+            self.trees.append((tree, feature_mask))  # 保存树和使用的特征掩码
+            
+            # 更新预测值
+            tree_pred_sub = tree.predict(X_sub)
+            
+            if self.subsample < 1.0:
+                # 将子样本的预测值扩展到整个样本集
+                tree_pred = np.zeros(n_samples, dtype=np.float64)
+                np.put(tree_pred, sample_mask, tree_pred_sub)
+            else:
+                tree_pred = tree_pred_sub
+            
+            y_pred += self.learning_rate * tree_pred
+            
+            # 记录树的信息
+            self.logger.append(f"  Tree built with {tree.num_leaves} leaves")
+            self.logger.extend([f"    {line}" for line in tree_logger])
+            
+            # 计算当前的损失
+            loss = -np.mean(y * np.log(self._sigmoid(y_pred)) + (1 - y) * np.log(1 - self._sigmoid(y_pred)))
+            self.logger.append(f"  Current loss: {loss:.6f}")
+        
+        self.logger.append("="*80)
+        self.logger.append("Training completed!")
+        return self
+    
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        """
+        预测概率
+        
+        参数：
+        X: 特征矩阵 (n_samples, n_features)
+        
+        返回：
+        probabilities: 预测概率 (n_samples, 2)
+        """
+        n_samples = X.shape[0]
+        y_pred = np.full(n_samples, self.initial_score, dtype=np.float64)
+        
+        for tree, feature_mask in self.trees:
+            X_tree = X[:, feature_mask]
+            y_pred += self.learning_rate * tree.predict(X_tree)
+        
+        p = self._sigmoid(y_pred)
+        return np.column_stack((1 - p, p))
+    
+    def predict(self, X: np.ndarray, threshold: float = 0.5) -> np.ndarray:
+        """
+        预测类别
+        
+        参数：
+        X: 特征矩阵 (n_samples, n_features)
+        threshold: 分类阈值
+        
+        返回：
+        predictions: 预测类别 (n_samples,)
+        """
+        proba = self.predict_proba(X)[:, 1]
+        return (proba > threshold).astype(int)
+
+
+def main():
+    """
+    主函数，用于测试模型
+    """
+    # 生成简单的测试数据
+    np.random.seed(42)
+    X = np.random.randn(100, 5)
+    y = (X[:, 0] + X[:, 1] > 0).astype(int)
+    
+    # 训练模型
+    model = LeafXGBoost(n_estimators=5, max_depth=3, max_leaves=8, learning_rate=0.1, random_state=42)
+    model.fit(X, y)
+    
+    # 预测
+    y_pred = model.predict(X)
+    y_proba = model.predict_proba(X)
+    
+    print("Predictions:", y_pred[:10])
+    print("Probabilities:", y_proba[:10])
+    print("Accuracy:", np.mean(y_pred == y))
+    
+    # 保存日志
+    with open("leaf_xgboost_train_log.txt", "w") as f:
+        for line in model.logger:
+            f.write(line + "\n")
+
+
+if __name__ == "__main__":
+    main()
