@@ -1,0 +1,282 @@
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, precision_score, recall_score, roc_auc_score
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+
+class DynamicLogisticEnsemble:
+    """
+    Dynamic Logistic Regression Ensemble model based on the paper:
+    "Dynamic Logistic Ensembles with Recursive Probability and Automatic Subset Splitting for Enhanced Binary Classification"
+    
+    Parameters:
+    -----------
+    n_layers : int, default=2
+        Number of layers in the ensemble
+    lr_params : dict, default=None
+        Parameters to pass to the LogisticRegression models
+    split_threshold : float, default=0.5
+        Threshold for automatic subset splitting
+    class_weight : str or dict, default=None
+        Class weight parameter for LogisticRegression to handle class imbalance
+    """
+    def __init__(self, n_layers=2, lr_params=None, split_threshold=0.5, class_weight='balanced'):
+        self.n_layers = n_layers
+        self.lr_params = lr_params or {'random_state': 42, 'max_iter': 1000}
+        # Add class_weight to logistic regression parameters
+        if 'class_weight' not in self.lr_params:
+            self.lr_params['class_weight'] = class_weight
+        self.split_threshold = split_threshold  # Custom split threshold
+        self.models = []  # Store all logistic regression models
+        
+        # Calculate the number of models needed for n layers
+        # Layer 1: 1 model
+        # Layer 2: 2 more models (total 3)
+        # Layer 3: 4 more models (total 7)
+        # Layer 4: 8 more models (total 15)
+        # General formula: 2^n - 1 models
+        self.n_models = 2 ** self.n_layers - 1
+        
+        # Initialize all models
+        for i in range(self.n_models):
+            self.models.append(LogisticRegression(**self.lr_params))
+    
+    def sigmoid(self, z):
+        """Sigmoid function"""
+        return 1 / (1 + np.exp(-z))
+    
+    def fit(self, X, y):
+        """
+        Fit the dynamic logistic ensemble model
+        
+        Parameters:
+        -----------
+        X : array-like, shape (n_samples, n_features)
+            Training data
+        y : array-like, shape (n_samples,)
+            Target values
+        """
+        # For simplicity, we'll implement this recursively
+        # The model structure is a binary tree where each node is a logistic regression model
+        # The output of each node is used to split the data for the next layer
+        
+        # Store the data splits for each layer
+        data_splits = [(X, y)]
+        
+        for layer in range(self.n_layers):
+            # Number of models in current layer: 2^layer
+            n_models_in_layer = 2 ** layer
+            next_data_splits = []
+            
+            for i in range(n_models_in_layer):
+                # Get the current data split
+                X_split, y_split = data_splits[i]
+                
+                # Fit the model
+                model_idx = 2 ** layer - 1 + i  # Calculate the model index
+                self.models[model_idx].fit(X_split, y_split)
+                
+                # Make predictions to split the data for the next layer
+                if layer < self.n_layers - 1:  # Not the last layer
+                    y_pred_prob = self.models[model_idx].predict_proba(X_split)[:, 1]
+                    
+                    # This is the "automatic subset splitting" part
+                    # Check if we have both classes before splitting
+                    if len(np.unique(y_split)) < 2:
+                        # If only one class, don't split further
+                        continue
+                        
+                    X_left = X_split[y_pred_prob >= self.split_threshold]
+                    y_left = y_split[y_pred_prob >= self.split_threshold]
+                    X_right = X_split[y_pred_prob < self.split_threshold]
+                    y_right = y_split[y_pred_prob < self.split_threshold]
+                    
+                    # Ensure both subsets have at least one sample and both classes
+                    if len(X_left) > 0 and len(X_right) > 0 and len(np.unique(y_left)) > 0 and len(np.unique(y_right)) > 0:
+                        next_data_splits.extend([(X_left, y_left), (X_right, y_right)])
+            
+            # Move to the next layer
+            data_splits = next_data_splits
+    
+    def predict_proba(self, X):
+        """
+        Predict class probabilities for X
+        
+        Parameters:
+        -----------
+        X : array-like, shape (n_samples, n_features)
+            Input data
+        
+        Returns:
+        --------
+        y_prob : array-like, shape (n_samples, 2)
+            Class probabilities for the positive and negative classes
+        """
+        # Initialize with the root model's predictions
+        y_prob = np.zeros((X.shape[0], 2))
+        
+        # For each sample, we need to traverse the tree to get the final probability
+        for i in range(X.shape[0]):
+            x = X[i:i+1]
+            
+            # Start with the root model (index 0)
+            current_model_idx = 0
+            
+            for layer in range(self.n_layers):
+                # Get the current model
+                model = self.models[current_model_idx]
+                
+                # Predict the probability
+                prob = model.predict_proba(x)[0][1]
+                
+                # If it's the last layer, use this as the final probability
+                if layer == self.n_layers - 1:
+                    final_prob = prob
+                    break
+                
+                # Otherwise, decide which child model to use next
+                # Left child: index 2 * current_model_idx + 1
+                # Right child: index 2 * current_model_idx + 2
+                if prob >= self.split_threshold:
+                    current_model_idx = 2 * current_model_idx + 1
+                else:
+                    current_model_idx = 2 * current_model_idx + 2
+            
+            y_prob[i, 1] = final_prob
+            y_prob[i, 0] = 1 - final_prob
+        
+        return y_prob
+    
+    def predict(self, X):
+        """
+        Predict class labels for X
+        
+        Parameters:
+        -----------
+        X : array-like, shape (n_samples, n_features)
+            Input data
+        
+        Returns:
+        --------
+        y_pred : array-like, shape (n_samples,)
+            Class labels
+        """
+        y_prob = self.predict_proba(X)
+        return (y_prob[:, 1] >= 0.5).astype(int)
+
+def main():
+    # Load the dataset
+    print("Loading dataset...")
+    train_df = pd.read_csv('credit-risk-analysis-using-ML-main/dataset/train.csv')
+    
+    # Preprocess the data
+    print("Preprocessing data...")
+    
+    # Separate features and target
+    X = train_df.drop(['customer_id', 'name', 'credit_card_default'], axis=1)
+    y = train_df['credit_card_default']
+    
+    # Split into train and validation sets
+    X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+    
+    # Define preprocessing pipeline
+    categorical_features = ['gender', 'owns_car', 'owns_house', 'occupation_type']
+    numerical_features = ['age', 'no_of_children', 'net_yearly_income', 'no_of_days_employed', 
+                         'total_family_members', 'migrant_worker', 'yearly_debt_payments', 
+                         'credit_limit', 'credit_limit_used(%)', 'credit_score', 'prev_defaults', 
+                         'default_in_last_6months']
+    
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ('num', Pipeline([
+                ('imputer', SimpleImputer(strategy='median')),
+                ('scaler', StandardScaler())
+            ]), numerical_features),
+            ('cat', Pipeline([
+                ('imputer', SimpleImputer(strategy='most_frequent')),
+                ('encoder', OneHotEncoder(drop='first', sparse_output=False))
+            ]), categorical_features)
+        ]
+    )
+    
+    # Preprocess the data
+    X_train_preprocessed = preprocessor.fit_transform(X_train)
+    X_val_preprocessed = preprocessor.transform(X_val)
+    
+    # Define models to compare
+    models = {
+        'Logistic Regression (Baseline)': LogisticRegression(random_state=42, max_iter=1000),
+        '1-Layer Dynamic Ensemble': DynamicLogisticEnsemble(n_layers=1, lr_params={'random_state': 42, 'max_iter': 1000}),
+        '2-Layer Dynamic Ensemble': DynamicLogisticEnsemble(n_layers=2, lr_params={'random_state': 42, 'max_iter': 1000})
+    }
+    
+    # Train and evaluate models
+    print("\nTraining and evaluating models...")
+    results = {}
+    
+    for model_name, model in models.items():
+        print(f"Training {model_name}...")
+        
+        if model_name == 'Logistic Regression (Baseline)':
+            # Train baseline model
+            model.fit(X_train_preprocessed, y_train)
+            
+            # Make predictions
+            y_train_pred = model.predict(X_train_preprocessed)
+            y_val_pred = model.predict(X_val_preprocessed)
+            y_val_prob = model.predict_proba(X_val_preprocessed)[:, 1]
+        else:
+            # Train dynamic ensemble model
+            model.fit(X_train_preprocessed, y_train)
+            
+            # Make predictions
+            y_train_pred = model.predict(X_train_preprocessed)
+            y_val_pred = model.predict(X_val_preprocessed)
+            y_val_prob = model.predict_proba(X_val_preprocessed)[:, 1]
+        
+        # Calculate metrics
+        train_accuracy = accuracy_score(y_train, y_train_pred)
+        val_accuracy = accuracy_score(y_val, y_val_pred)
+        val_precision = precision_score(y_val, y_val_pred)
+        val_recall = recall_score(y_val, y_val_pred)
+        val_auc = roc_auc_score(y_val, y_val_prob)
+        
+        results[model_name] = {
+            'Train Accuracy': train_accuracy,
+            'Validation Accuracy': val_accuracy,
+            'Validation Precision': val_precision,
+            'Validation Recall': val_recall,
+            'Validation AUC': val_auc
+        }
+        
+        print(f"  Train Accuracy: {train_accuracy:.4f}")
+        print(f"  Validation Accuracy: {val_accuracy:.4f}")
+        print(f"  Validation Precision: {val_precision:.4f}")
+        print(f"  Validation Recall: {val_recall:.4f}")
+        print(f"  Validation AUC: {val_auc:.4f}")
+        print()
+    
+    # Print results in a table
+    print("\n" + "="*60)
+    print("Model Performance Comparison")
+    print("="*60)
+    print(f"{'Model':<40} {'Train Acc':>10} {'Val Acc':>10} {'Precision':>10} {'Recall':>10} {'AUC':>10}")
+    print("-"*60)
+    
+    for model_name, metrics in results.items():
+        print(f"{model_name:<40} {metrics['Train Accuracy']:>10.4f} {metrics['Validation Accuracy']:>10.4f} "
+              f"{metrics['Validation Precision']:>10.4f} {metrics['Validation Recall']:>10.4f} {metrics['Validation AUC']:>10.4f}")
+    
+    print("="*60)
+    
+    # Save results to a CSV file
+    results_df = pd.DataFrame(results).T
+    results_df.to_csv('model_results.csv')
+    print("\nResults saved to model_results.csv")
+
+if __name__ == "__main__":
+    main()
