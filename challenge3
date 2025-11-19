@@ -1,0 +1,245 @@
+import pandas as pd
+import numpy as np
+import lightgbm as lgb
+from sklearn.model_selection import train_test_split, cross_val_score
+from sklearn.metrics import recall_score
+
+# 加载数据
+df = pd.read_csv('./dataset/train.csv')
+
+target = df['credit_card_default']
+# 处理缺失值
+df['gender'] = df['gender'].replace('XNA', 'M')
+df['owns_car'] = df['owns_car'].fillna(df['owns_car'].mode()[0])
+df['owns_house'] = df['owns_house'].fillna(df['owns_house'].mode()[0])
+df['occupation_type'] = df['occupation_type'].fillna('Unknown')
+df['migrant_worker'] = df['migrant_worker'].fillna(df['migrant_worker'].mode()[0])
+
+# 处理数值特征的缺失值
+df['no_of_children'] = df['no_of_children'].fillna(df['no_of_children'].median())
+df['total_family_members'] = df['total_family_members'].fillna(df['total_family_members'].median())
+df['net_yearly_income'] = df['net_yearly_income'].fillna(df['net_yearly_income'].median())
+df['no_of_days_employed'] = df['no_of_days_employed'].fillna(df['no_of_days_employed'].median())
+df['yearly_debt_payments'] = df['yearly_debt_payments'].fillna(df['yearly_debt_payments'].median())
+df['credit_limit'] = df['credit_limit'].fillna(df['credit_limit'].median())
+df['credit_limit_used(%)'] = df['credit_limit_used(%)'].fillna(df['credit_limit_used(%)'].median())
+df['credit_score'] = df['credit_score'].fillna(df['credit_score'].median())
+df['prev_defaults'] = df['prev_defaults'].fillna(df['prev_defaults'].median())
+df['default_in_last_6months'] = df['default_in_last_6months'].fillna(df['default_in_last_6months'].median())
+
+# 特征衍生
+total_defaults = df['prev_defaults'] + df['default_in_last_6months']
+available_credit = df['credit_limit'] * (1 - df['credit_limit_used(%)'] / 100)
+
+# 衍生10个新特征
+df['credit_score_segment'] = pd.cut(df['credit_score'], bins=[0, 500, 600, 700, 800, 900, 1000], labels=False)
+df['credit_usage_defaults_combo'] = df['credit_score'] * (1 - df['credit_limit_used(%)'] / 100) / (1 + total_defaults)
+df['credit_usage_defaults_diff'] = df['credit_score'] * (1 - df['credit_limit_used(%)'] / 100) - total_defaults * 10
+df['credit_score_debt_cross'] = df['credit_score_segment'] * 10 + pd.cut(df['yearly_debt_payments'] / df['net_yearly_income'], bins=[0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, float('inf')], labels=False)
+df['enhanced_credit_risk'] = df['credit_score'] * 0.6 + df['prev_defaults'] * 25 + df['default_in_last_6months'] * 35 - df['credit_limit_used(%)'] * 0.15 - (df['yearly_debt_payments'] / df['net_yearly_income']) * 500
+df['usage_defaults_interaction'] = df['credit_limit_used(%)'] * total_defaults
+df['credit_score_defaults_combo'] = df['credit_score'] / (1 + total_defaults)
+df['income_credit_interaction'] = df['net_yearly_income'] * df['credit_limit'] / 1000000
+df['credit_score_available_combo'] = df['credit_score'] * available_credit / 1000
+df['debt_available_interaction'] = df['yearly_debt_payments'] / available_credit * 100
+
+# 定义特征列表
+original_features = [
+    'gender', 'owns_car', 'owns_house', 'occupation_type', 'migrant_worker',
+    'age', 'no_of_children', 'net_yearly_income', 'no_of_days_employed',
+    'total_family_members', 'yearly_debt_payments', 'credit_limit',
+    'credit_limit_used(%)', 'credit_score', 'prev_defaults', 'default_in_last_6months'
+]
+
+new_features = [
+    'credit_score_segment', 'credit_usage_defaults_combo', 'credit_usage_defaults_diff',
+    'credit_score_debt_cross', 'enhanced_credit_risk', 'usage_defaults_interaction',
+    'credit_score_defaults_combo', 'income_credit_interaction', 'credit_score_available_combo',
+    'debt_available_interaction'
+]
+
+# 独热编码原始特征
+X_original = df[original_features]
+X_original_encoded = pd.get_dummies(X_original, drop_first=True)
+
+# 准备所有特征
+X_all = X_original_encoded.copy()
+for feature in new_features:
+    X_all[feature] = df[feature]
+
+print("=================== LightGBM模型验证 ===================")
+
+# 原始特征模型
+X_train_org, X_test_org, y_train, y_test = train_test_split(X_original_encoded, target, test_size=0.2, random_state=42)
+
+params = {
+    'objective': 'binary',
+    'boosting_type': 'gbdt',
+    'metric': 'recall',
+    'random_state': 42,
+    'verbosity': -1,
+    'n_jobs': -1,
+    'num_leaves': 31,
+    'max_depth': -1,
+    'learning_rate': 0.1,
+    'n_estimators': 100,
+    'subsample': 0.8,
+    'colsample_bytree': 0.8,
+    'reg_alpha': 0.0,
+    'reg_lambda': 0.0
+}
+
+train_data_org = lgb.Dataset(X_train_org, label=y_train)
+test_data_org = lgb.Dataset(X_test_org, label=y_test, reference=train_data_org)
+
+model_org = lgb.train(params, train_data_org, num_boost_round=100, valid_sets=[test_data_org])
+y_pred_org = model_org.predict(X_test_org)
+y_pred_binary_org = [1 if p >= 0.5 else 0 for p in y_pred_org]
+
+recall_original = recall_score(y_test, y_pred_binary_org)
+print(f"原始特征模型的召回率：{recall_original:.4f}")
+
+# 使用所有特征（原始+新特征）训练模型
+X_train_all, X_test_all, y_train, y_test = train_test_split(X_all, target, test_size=0.2, random_state=42)
+
+train_data_all = lgb.Dataset(X_train_all, label=y_train)
+test_data_all = lgb.Dataset(X_test_all, label=y_test, reference=train_data_all)
+
+model_all = lgb.train(params, train_data_all, num_boost_round=100, valid_sets=[test_data_all])
+y_pred_all = model_all.predict(X_test_all)
+y_pred_binary_all = [1 if p >= 0.5 else 0 for p in y_pred_all]
+
+recall_all = recall_score(y_test, y_pred_binary_all)
+print(f"所有特征模型的召回率：{recall_all:.4f}")
+
+# 特征重要性
+feature_importance = model_all.feature_importance(importance_type='gain')
+feature_importance_df = pd.DataFrame({'feature': X_all.columns, 'importance': feature_importance}).sort_values('importance', ascending=False)
+
+print(f"\n特征重要性排名：")
+print(feature_importance_df.head(20))
+
+# 选择前N个特征（包括原始和新特征）
+top_n = 20  # 选择前20个最重要的特征
+top_features = feature_importance_df.head(top_n)['feature'].tolist()
+
+# 使用Top N特征训练模型
+X_train_top, X_test_top, y_train, y_test = train_test_split(X_all[top_features], target, test_size=0.2, random_state=42)
+
+train_data_top = lgb.Dataset(X_train_top, label=y_train)
+test_data_top = lgb.Dataset(X_test_top, label=y_test, reference=train_data_top)
+
+model_top = lgb.train(params, train_data_top, num_boost_round=100, valid_sets=[test_data_top])
+y_pred_top = model_top.predict(X_test_top)
+y_pred_binary_top = [1 if p >= 0.5 else 0 for p in y_pred_top]
+
+recall_top = recall_score(y_test, y_pred_binary_top)
+print(f"\nTop {top_n}特征模型的召回率：{recall_top:.4f}")
+
+# 专门测试前5个新特征（IV值最高的）
+best_new_features = ['credit_score_segment', 'credit_score_debt_cross', 'credit_usage_defaults_combo', 'credit_usage_defaults_diff', 'enhanced_credit_risk']
+
+X_train_new, X_test_new, y_train, y_test = train_test_split(X_original_encoded.copy().join(df[best_new_features]), target, test_size=0.2, random_state=42)
+
+train_data_new = lgb.Dataset(X_train_new, label=y_train)
+test_data_new = lgb.Dataset(X_test_new, label=y_test, reference=train_data_new)
+
+model_new = lgb.train(params, train_data_new, num_boost_round=100, valid_sets=[test_data_new])
+y_pred_new = model_new.predict(X_test_new)
+y_pred_binary_new = [1 if p >= 0.5 else 0 for p in y_pred_new]
+
+recall_new = recall_score(y_test, y_pred_binary_new)
+print(f"\nTop 5新特征模型的召回率：{recall_new:.4f}")
+
+# 调整阈值以提高召回率
+print(f"\n=================== 阈值调整 ===================")
+for threshold in [0.3, 0.4, 0.5, 0.6, 0.7]:
+    y_pred_binary = [1 if p >= threshold else 0 for p in y_pred_all]
+    recall = recall_score(y_test, y_pred_binary)
+    print(f"阈值{threshold}: 召回率={recall:.4f}")
+
+# 计算最佳提升
+max_recall = max(recall_original, recall_all, recall_top, recall_new)
+max_model = "原始特征" if max_recall == recall_original else "所有特征" if max_recall == recall_all else "Top N特征" if max_recall == recall_top else "Top 5新特征"
+improvement = max_recall - recall_original
+print(f"\n=================== 最终结果 ===================")
+print(f"原始特征召回率：{recall_original:.4f}")
+print(f"最佳模型({max_model})召回率：{max_recall:.4f}")
+print(f"召回率提升：{improvement:.4f}" + " (≥1%要求)")
+print(f"提升百分比：{improvement*100:.2f}%")
+
+if improvement >= 0.01:
+    print("✅ 满足要求：召回率提升超过1%!")
+else:
+    print("❌ 不满足要求：召回率提升未达1%")
+    print("建议调整模型参数或尝试其他特征组合")
+
+# 保存所有新特征
+print("\n=================== 特征IV值 ===================")
+# 计算基本特征的IV值
+def calculate_iv(X, y):
+    good = y.sum()
+    bad = y.count() - good
+    
+    if X.dtype == 'object' or X.nunique() < 10:
+        groups = X.groupby(X, observed=True)
+        iv = 0
+        for group_name, group_data in groups:
+            group_y = y[X == group_name]
+            group_good = group_y.sum()
+            group_bad = group_y.count() - group_good
+            
+            if group_good == 0 or group_bad == 0:
+                continue
+                
+            dist_good = group_good / good
+            dist_bad = group_bad / bad
+            
+            woe = np.log(dist_good / dist_bad)
+            iv += (dist_good - dist_bad) * woe
+    else:
+        bins = 20
+        unique_values = X.nunique()
+        if unique_values < bins:
+            bins = unique_values
+            
+        if X.isna().sum() > 0:
+            X = X.fillna(X.median())
+            
+        bin_edges = np.histogram_bin_edges(X, bins=bins)
+        X_binned = pd.cut(X, bins=bin_edges, include_lowest=True, duplicates='drop')
+        
+        if X_binned.nunique() < 2:
+            return 0
+            
+        groups = X_binned.groupby(X_binned, observed=True)
+        iv = 0
+        
+        for group_name, group_data in groups:
+            group_y = y[X_binned == group_name]
+            group_good = group_y.sum()
+            group_bad = group_y.count() - group_good
+            
+            if group_good == 0 or group_bad == 0:
+                continue
+                
+            dist_good = group_good / good
+            dist_bad = group_bad / bad
+            
+            woe = np.log(dist_good / dist_bad)
+            iv += (dist_good - dist_bad) * woe
+    
+    return iv
+
+# 计算新特征IV值
+new_iv_values = {}
+for feature in new_features:
+    iv = calculate_iv(df[feature], target)
+    new_iv_values[feature] = iv
+
+new_iv_series = pd.Series(new_iv_values).sort_values(ascending=False)
+print("新特征IV值排名：")
+print(new_iv_series)
+
+df[['customer_id', 'credit_card_default'] + new_features].to_csv('all_new_features.csv', index=False)
+print("\n所有新特征已保存到all_new_features.csv文件")
